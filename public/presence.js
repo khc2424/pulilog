@@ -1,4 +1,9 @@
 let studentPresenceTimer=null,presenceSequence=0,presencePosting=false;
+const activityOutboxKey='pulilog-student-activity-v1',activityRetryWindow=10*60*1000;
+let activityOutbox=[];
+try{activityOutbox=JSON.parse(sessionStorage.getItem(activityOutboxKey)||'[]')}catch{}
+if(!Array.isArray(activityOutbox))activityOutbox=[];
+const playbackStates={'-1':'loading',0:'ended',1:'playing',2:'paused',3:'buffering',5:'loading'};
 const presenceClientId=crypto.randomUUID();
 let presenceVideoId='',presencePlayer=null,presencePlayerState='browsing',presenceGeneration=0,youtubeReadyPromise=null;
 let teacherPresenceRows=[],teacherPresenceTimer=null,teacherPresencePolling=false;
@@ -12,29 +17,62 @@ function youtubePlayerAPI(){
   const script=document.createElement('script');script.src='https://www.youtube.com/iframe_api';script.async=true;script.onerror=()=>{clearTimeout(timeout);youtubeReadyPromise=null;reject(new Error('영상 상태 연결 실패'))};document.head.appendChild(script);
  });return youtubeReadyPromise;
 }
-function presenceSnapshot(online=true){
+function presenceSnapshot(online=true,reportedState=null){
  let position=null,state=presencePlayerState;
- if(presencePlayer&&state!=='unavailable'){try{const code=presencePlayer.getPlayerState();state=({'-1':'loading',0:'ended',1:'playing',2:'paused',3:'buffering',5:'loading'})[code]||'loading';const value=presencePlayer.getCurrentTime();if(Number.isFinite(value))position=Math.max(0,value)}catch{state='unavailable'}}
- return {client_id:presenceClientId,sequence:++presenceSequence,online,visible:!document.hidden,video_id:presenceVideoId,state:presenceVideoId?state:'browsing',position_seconds:position};
+ if(reportedState)state=reportedState;
+ if(presencePlayer&&state!=='unavailable'){try{const code=presencePlayer.getPlayerState();state=reportedState??playbackStates[code]??state;const value=presencePlayer.getCurrentTime();if(Number.isFinite(value))position=Math.max(0,value)}catch{} }
+ return {client_id:presenceClientId,sequence:++presenceSequence,sampled_at:Date.now(),online,visible:!document.hidden,video_id:presenceVideoId,state:presenceVideoId?state:'browsing',position_seconds:position};
 }
-async function sendStudentPresence(online=true,keepalive=false){
+function saveActivityOutbox(){
+ try{
+  if(activityOutbox.length)sessionStorage.setItem(activityOutboxKey,JSON.stringify(activityOutbox));
+  else sessionStorage.removeItem(activityOutboxKey);
+ }catch{}
+}
+function activityPayload(item){
+ return {...item.data,sample_age_ms:Math.max(0,Date.now()-item.data.sampled_at)};
+}
+function queueStudentActivity(path,data){
+ activityOutbox.push({studentId:signedStudent.id,path,data:{...data,student_id:signedStudent.id}});
+ saveActivityOutbox();
+ return flushStudentActivity();
+}
+async function flushStudentActivity(){
+ if(presencePosting||!signedStudent)return;
+ presencePosting=true;
+ try{
+  while(activityOutbox.length&&signedStudent){
+   const item=activityOutbox[0];
+   if(item.studentId!==signedStudent.id||Date.now()-item.data.sampled_at>activityRetryWindow){
+    activityOutbox.shift();saveActivityOutbox();continue;
+   }
+   try{
+    const response=await fetch(item.path,{method:'POST',credentials:'same-origin',keepalive:true,headers:{'Content-Type':'application/json','X-AXIS-Request':'1'},body:JSON.stringify(activityPayload(item))});
+    if(!response.ok&&![400,401,403,404].includes(response.status))return;
+   }catch{return}
+   const index=activityOutbox.indexOf(item);
+   if(index>=0)activityOutbox.splice(index,1);
+   saveActivityOutbox();
+  }
+ }finally{presencePosting=false}
+}
+function sendStudentPresence(online=true,reportedState=null){
  if(!signedStudent||(!studentMode&&online))return;
- if(presencePosting&&online&&!keepalive)return;
- const data=presenceSnapshot(online);presencePosting=true;
- try{await fetch('/api/presence',{method:'POST',credentials:'same-origin',keepalive,headers:{'Content-Type':'application/json','X-AXIS-Request':'1'},body:JSON.stringify(data)})}catch{}finally{presencePosting=false}
+ activityOutbox=activityOutbox.filter(item=>item.studentId===signedStudent.id&&Date.now()-item.data.sampled_at<=activityRetryWindow);
+ return queueStudentActivity('/api/presence',presenceSnapshot(online,reportedState));
 }
 function syncStudentPresence(){
- if(signedStudent&&studentMode){if(!studentPresenceTimer){studentPresenceTimer=setInterval(()=>sendStudentPresence(),20000);sendStudentPresence()}}
- else if(studentPresenceTimer){clearInterval(studentPresenceTimer);studentPresenceTimer=null;sendStudentPresence(false,true)}
+ if(signedStudent&&studentMode){if(!studentPresenceTimer){studentPresenceTimer=setInterval(()=>sendStudentPresence(),20000);youtubePlayerAPI().catch(()=>{});sendStudentPresence()}}
+ else if(studentPresenceTimer){clearInterval(studentPresenceTimer);studentPresenceTimer=null;sendStudentPresence(false)}
 }
 function stopLessonTracking(){
- if(!presenceVideoId)return;sendStudentPresence(true,true);presenceGeneration++;const old=presencePlayer;presencePlayer=null;presenceVideoId='';presencePlayerState='browsing';try{old?.destroy()}catch{}sendStudentPresence();
+ if(!presenceVideoId)return;sendStudentPresence();presenceGeneration++;const old=presencePlayer;presencePlayer=null;presenceVideoId='';presencePlayerState='browsing';try{old?.destroy()}catch{}sendStudentPresence();
 }
 async function startLessonTracking(id){
  stopLessonTracking();const generation=++presenceGeneration;presenceVideoId=id;presencePlayerState='loading';sendStudentPresence();
  const frame=document.querySelector('#lesson-player');
  try{const YT=await youtubePlayerAPI();if(generation!==presenceGeneration||!frame?.isConnected)return;
-  presencePlayer=new YT.Player(frame,{events:{onReady:()=>{if(generation===presenceGeneration)sendStudentPresence()},onStateChange:()=>{if(generation===presenceGeneration){presencePlayerState='loading';sendStudentPresence()}},onError:()=>{if(generation===presenceGeneration){presencePlayerState='unavailable';sendStudentPresence()}}}});
+  presencePlayer=new YT.Player(frame,{events:{onReady:()=>{if(generation===presenceGeneration)sendStudentPresence()},onStateChange:event=>{if(generation===presenceGeneration){presencePlayerState=playbackStates[event.data]||'loading';sendStudentPresence(true,presencePlayerState)}},onError:()=>{if(generation===presenceGeneration){presencePlayerState='unavailable';sendStudentPresence()}}}});
  }catch{if(generation===presenceGeneration){presencePlayerState='unavailable';sendStudentPresence()}}
 }
 function seekTrackedLesson(seconds){try{if(!presencePlayer?.seekTo)return false;presencePlayer.seekTo(seconds,true);presencePlayer.playVideo();return true}catch{return false}}
@@ -51,13 +89,25 @@ function bindPresenceDashboard(){
  if(teacherPresenceTimer){clearInterval(teacherPresenceTimer);teacherPresenceTimer=null}
  if($('#student-presence-panel')){refreshPresenceDashboard();teacherPresenceTimer=setInterval(refreshPresenceDashboard,20000)}
 }
-document.addEventListener('visibilitychange',()=>{if(signedStudent&&studentMode)sendStudentPresence(true,true)});
-window.addEventListener('pagehide',()=>sendStudentPresence(false,true));
+document.addEventListener('visibilitychange',()=>{if(signedStudent&&studentMode)sendStudentPresence()});
+window.addEventListener('pagehide',()=>{
+ if(!signedStudent)return;
+ const hasPending=presencePosting||activityOutbox.length>0;
+ sendStudentPresence(false);
+ // Send the pending sequence together: the first request may still be in flight.
+ if(hasPending){
+  const items=activityOutbox.map(activityPayload);
+  fetch('/api/presence',{method:'POST',credentials:'same-origin',keepalive:true,
+   headers:{'Content-Type':'application/json','X-AXIS-Request':'1'},body:JSON.stringify({items})}).catch(()=>{});
+ }
+});
+window.addEventListener('pageshow',event=>{if(event.persisted)sendStudentPresence()});
+window.addEventListener('online',()=>flushStudentActivity());
 window.addEventListener('hashchange',()=>syncStudentPresence());
 if(accountReady)syncStudentPresence();
 
 function recordYouTubeOpen(videoId){
  if(!signedStudent||!studentMode)return;
- fetch('/api/student/youtube-open',{method:'POST',credentials:'same-origin',keepalive:true,headers:{'Content-Type':'application/json','X-AXIS-Request':'1'},body:JSON.stringify({client_id:presenceClientId,event_id:crypto.randomUUID(),video_id:videoId})}).catch(()=>{});
+ queueStudentActivity('/api/student/youtube-open',{client_id:presenceClientId,event_id:crypto.randomUUID(),video_id:videoId,sampled_at:Date.now()});
  try{presencePlayer?.pauseVideo()}catch{}
 }

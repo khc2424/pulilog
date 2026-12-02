@@ -153,10 +153,35 @@ export function createApp(cfg,store,options={}){
     return send(res,200,await studentTools.ask(student,video,d));
    }
    if(path==='/api/presence'||path==='/api/student/youtube-open'){
-    const student=await requireRole(req),studentSession=await sessionRecord(req),videoId=String(d.video_id||'');let video=null;
-    if(videoId){const [videos,relations]=await Promise.all([store.all('videos',{id:videoId},['id','title','published']),store.all('video_classes',{video_id:videoId,class_name:student.class_name})]);check(videos[0]?.published&&relations.length,'이 반에서 볼 수 없는 영상이에요.',403);video=videos[0]}
-    if(path==='/api/student/youtube-open'){check(video,'영상을 선택해주세요.');await activity.mutate(studentSession,student,d,video,{external:true})}
-    else{presence.update(studentSession,student,d);await activity.mutate(studentSession,student,d,video);if(video)await studentTools.saveResume(student,d)}
+    const student=await requireRole(req),studentSession=await sessionRecord(req),videosById=new Map();
+    async function recordActivity(input,external){
+     check(input&&typeof input==='object'&&!Array.isArray(input),'재생 정보가 올바르지 않아요.');
+     check(input.student_id===undefined||input.student_id===student.id,'접속 학생이 바뀌었어요.',403);
+     const videoId=String(input.video_id||'');let video=null;
+     if(videoId){
+      if(!videosById.has(videoId)){
+       const [videos,relations]=await Promise.all([store.all('videos',{id:videoId},['id','title','published']),store.all('video_classes',{video_id:videoId,class_name:student.class_name})]);
+       videosById.set(videoId,videos[0]?.published&&relations.length?videos[0]:null);
+      }
+      video=videosById.get(videoId);check(video,'이 반에서 볼 수 없는 영상이에요.',403);
+     }
+     if(external){
+      check(video,'영상을 선택해주세요.');
+      await activity.mutate(studentSession,student,input,video,{external:true});
+     }else{
+      presence.update(studentSession,student,input);
+      await activity.mutate(studentSession,student,input,video);
+      if(video)await studentTools.saveResume(student,input);
+     }
+    }
+    if(path==='/api/presence'&&Array.isArray(d.items)){
+     check(d.items.length<=300,'시청 기록을 다시 보내주세요.');
+     for(const item of d.items){
+      if(item?.student_id!==student.id)continue;
+      try{await recordActivity(item,typeof item.event_id==='string')}
+      catch(error){if(![400,403,404].includes(error.status))throw error}
+     }
+    }else await recordActivity(d,path==='/api/student/youtube-open');
     return send(res,200,{ok:true});
    }
    if(path==='/api/logout'||path==='/api/teacher/logout'){const role=path.includes('/teacher/')?'teacher':'student';const token=cookieToken(req,role);if(token){if(role==='student')await activity.logout({digest:hash(token)});presence.removeSession(hash(token));await store.del('sessions',{digest:hash(token)})}return send(res,200,{ok:true},cookie(role,'',false,true))}
